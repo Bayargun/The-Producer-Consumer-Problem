@@ -16,3 +16,5 @@ tests/run_*.jsonl
 *.swp
 .DS_Store
 /test_buffer
+pc_tsan
+tsan.log

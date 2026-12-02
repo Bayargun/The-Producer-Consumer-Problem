@@ -1,6 +1,6 @@
 # Хэрэглэгчийн гарын авлага (Manual)
 
-Producer–Consumer Problem · F.CSM302 Бие даалт 1
+Producer–Consumer Problem · F.CSM302 · Баг **IV-2-12** · Бие даалт 2 эцсийн хувилбар (`v2.0`)
 
 Энэ гарын авлагыг дагаж, шинэ Linux компьютер дээр програмыг суулгах, ажиллуулах, UI ашиглах, туршилтыг дахин хийх боломжтой.
 
@@ -10,11 +10,12 @@ Producer–Consumer Problem · F.CSM302 Бие даалт 1
 
 | Хэрэгсэл | Хувилбар | Шалгах команд |
 |---|---|---|
-| Linux (Ubuntu, Debian гэх мэт) | Ubuntu 22.04+ дээр туршсан | `cat /etc/os-release` |
-| GCC (C11, pthread) | 11+ | `gcc --version` |
+| Linux (Ubuntu, Debian гэх мэт) | Ubuntu 22.04, 24.04 дээр туршсан | `cat /etc/os-release` |
+| GCC (C11, pthread) | 11+ (13.3 дээр туршсан) | `gcc --version` |
 | make | дурын | `make --version` |
-| Python 3 | 3.10+ | `python3 --version` |
-| Tkinter | Python-той тохирох | `python3 -c "import tkinter"` |
+| Python 3 | 3.10+ (3.12, 3.13 дээр туршсан) | `python3 --version` |
+| Tkinter | Python-той тохирох (зөвхөн UI-д) | `python3 -c "import tkinter"` |
+| Дэлгэц | зөвхөн UI-д: X server, WSLg эсвэл `xvfb-run` | `echo $DISPLAY` |
 
 Суулгах (нэг удаа):
 
@@ -23,6 +24,12 @@ sudo apt update
 sudo apt install build-essential python3 python3-tk git
 ```
 
+> **Дэлгэцгүй орчин (SSH, cloud VM):** `sudo apt install -y xvfb`, дараа нь `xvfb-run -a python3 src/gui.py`. Тест, командын мөрийн горимд дэлгэц хэрэггүй.
+>
+> **`python3-tk` суухгүй бол:** систем дээр Tk-тэй өөр Python байгаа эсэхийг шалгана (`python3.12 -c "import tkinter"`), байвал `make ui PYTHON=python3.12` гэж ажиллуулна.
+>
+> **Windows:** Windows 11-ийн WSL2 (WSLg) дээр UI шууд ажиллана. Windows 10-ийн WSL-д X server (жишээ нь VcXsrv) суулгаж `export DISPLAY=:0` тохируулна.
+>
 > **macOS/Windows:** Програм Linux-ийн POSIX unnamed semaphore (`sem_init`)-ийг ашигладаг. macOS дээр `sem_init` дэмжигддэггүй тул ажиллахгүй. Windows дээр **WSL (Ubuntu)** суулгаж ашиглана уу.
 
 ## 2. Татах ба хөрвүүлэх
@@ -39,6 +46,21 @@ make
 gcc -Wall -pthread src/buffer.c src/main.c -o pc
 ```
 
+`make` нь `-Wall -Wextra -O2`-оор хөрвүүлнэ. Хатуу горим (`-Wpedantic -Werror`, тест ашигладаг): `make strict`.
+
+Бүх make команд:
+
+| Команд | Юу хийх | Хугацаа |
+|---|---|---|
+| `make` | `./pc` үүсгэнэ | ~1 сек |
+| `make strict` | `-Wpedantic -Werror`-той хөрвүүлнэ | ~1 сек |
+| `make run` | номын жишээ `./pc 10 2 3` | 10 сек |
+| `make unit` | unit тест (1, 5, 64 нүд + 4P/4C) | ~1 сек |
+| `make test` | unit + 31 тохиолдол. **`tests/results.md`, `tests/logs/`-ийг дарж бичнэ** | ~1 мин |
+| `make tsan` | ThreadSanitizer-тэй ажиллуулж data race шалгана | ~10 сек |
+| `make ui` | UI (дэлгэц шаардлагатай) | — |
+| `make clean` | хөрвүүлсэн файлуудыг устгана | — |
+
 ## 3. Командын мөрөөс ажиллуулах (номын шаардлага)
 
 ```
@@ -53,6 +75,8 @@ gcc -Wall -pthread src/buffer.c src/main.c -o pc
 ./pc 10 1 3 5 1000 100     # consumer хурдан → буфер хоосорно
 ```
 
+Параметрийн муж: `sleep_sec` 1..3600, `producers`/`consumers` 1..32, `buffer_size` 1..64, `prod_ms`/`cons_ms` **0..10000** мс. (UI-ийн хурдны слайдер 0..3000 мс-ээр хязгаарлагдана; түүнээс удааныг командын мөрөөс өгнө.)
+
 Гаралт:
 
 ```
@@ -64,6 +88,27 @@ consumer 2 consumed 276671478
 ```
 
 `main` нь `sleep_sec` секунд унтаад програмыг дуусгана (номын Figure 7.15).
+
+`produced`/`consumed` мөрийг buffer-ийн mutex **дотор** хэвлэдэг тул `consumed X` мөр хэзээ ч `produced X`-ээс өмнө гарахгүй (БД2 засвар).
+
+### JSON горим ба терминалаас шалгах
+
+`-j` нь **заавал эхний** аргумент байна:
+
+```bash
+./pc -j 10 2 3 5 500 500                          # JSON мөрүүд
+./pc -j 3 2 3 5 500 500 | python3 tests/check_log.py   # I1–I6 шалгалт → PASS/FAIL
+./pc -j 3 2 3 5 500 500 > run.jsonl               # файлд хадгалах
+```
+
+Ажиллаж байх үед stdin-ээр хурд солих (UI яг ингэж ажилладаг):
+
+```bash
+(sleep 1; echo "prod_ms 200"; sleep 1; echo "cons_ms 100"; sleep 1) \
+  | ./pc -j 4 1 1 3 800 800 | grep -E '"speed"|"error"'
+```
+
+Команд нь яг `prod_ms N` эсвэл `cons_ms N` (N = 0..10000 бүхэл тоо). `prod_ms 200abc`, `prod_ms 10001`, 127-оос урт мөр зэрэгт `{"ev":"error"}` буцаана.
 
 ### Алдааны мессежүүд
 
@@ -96,17 +141,19 @@ make ui          # эсвэл: python3 src/gui.py
 - **▶ Эхлүүлэх**: оролтыг шалгаад `./pc -j ...`-г ажиллуулна.
 - **■ Зогсоох**: ажиллаж буй програмыг зогсооно.
 - **↺ Reset**: зогсоож, бүх тохиргоог анхны утгад нь буцаана.
-- **Лог хадгалах**: ажиллагааны бүх event-ийг `.jsonl` файлд хадгална.
-- **Зөв эсэхийг шалгах**: `tests/check_log.py`-г одоогийн лог дээр ажиллуулж PASS/FAIL харуулна.
+- **Лог хадгалах**: ажиллагааны event-ийг `.jsonl` файлд хадгална. Санах ойг хамгаалах үүднээс **эхний 200 000 мөр** хүртэл хадгална (0 мс хурдад ~2 сек). Бүтэн лог хэрэгтэй бол терминалаас `./pc -j ... > run.jsonl` ажиллуулна.
+- **Зөв эсэхийг шалгах**: `tests/check_log.py`-г хадгалсан лог дээр ажиллуулж PASS/FAIL харуулна.
+- Ажиллаж байх үед тоон талбар болон **бэлэн хувилбарын жагсаалт түгжигдэнэ**. Шинэ тохиргоо сонгохдоо эхлээд ■ Зогсоох дарна.
 
 ### 4.2 Дүрслэл (баруун хэсэг)
 
 | Хэсэг | Юу харуулах вэ |
 |---|---|
-| Producer / Consumer thread-үүд | Thread бүр нэг хайрцаг. **Цагаан** = sleep, **ногоон/улбар** = яг одоо produce/consume хийлээ, **улаан** = `sem_wait` дээр **хүлээж** байна. Доор нь хийсэн үйлдлийн тоо |
+| Producer / Consumer thread-үүд | Thread бүр нэг хайрцаг. **Цагаан** = sleep, **ногоон/улбар** = яг одоо produce/consume хийлээ, **улаан** = `sem_wait` дээр **хүлээж** байна, **цэнхэр хүрээ** = сая сэрлээ. Доор нь хийсэн үйлдлийн тоо |
 | Тойрог буфер | Нүд бүр: индекс, утга (сүүлийн 4 орон), хийсэн producer. Ногоон = дүүрсэн, саарал = хоосон. `▲in` = дараагийн бичих, `▲out` = дараагийн унших байрлал |
-| Синхрончлолын объектууд | `empty` (сул нүд), `full` (дүүрсэн нүд). Үргэлж `empty + full = size` |
-| Буферийн дүүргэлт | Сүүлийн 20 секундын дүүргэлтийн график. Улаан тасархай шугам = дүүрэн |
+| Синхрончлолын объектууд | C програмын `sem_getvalue`-ээр авсан **бодит** `empty`, `full` утга. **замд** = `sem_wait`-ийг давсан ч `sem_post` хараахан хийгээгүй нүд. Иймд `empty + full ≤ size` (тэнцүү биш!). Жишээ: ердийн хурдад event-ийг хэвлэж буй thread өөрөө "замд" байгаа тул ихэвчлэн `empty + full = size − 1`; 8P+8C, 0 мс үед 0–4 хооронд хэлбэлзэнэ |
+| Буферийн дүүргэлт | Сүүлийн 20 секундын дүүргэлтийн график. 20 мс тутмын **хамгийн бага/их** утгыг босоо зураасаар харуулна. Улаан тасархай шугам = дүүрэн |
+| Блоклогдсон (wait) | Thread `sem_wait` дээр үнэхээр блоклогдсон (`sem_trywait` амжилтгүй болсон) тоо |
 | Event лог | C програмаас ирсэн event бүр: `P2 → нүд[3]` (produce), `C1 ← нүд[0]` (consume), `ХҮЛЭЭЖ байна`, `сэрлээ` |
 
 ### 4.3 Санал болгох туршилтууд
@@ -130,10 +177,14 @@ make ui          # эсвэл: python3 src/gui.py
 make test        # эсвэл: python3 tests/run_tests.py
 ```
 
-1. Кодыг `-Wall -Wextra -Werror`-той хөрвүүлнэ.
+1. Кодыг `-Wall -Wextra -Wpedantic -Werror`-той хөрвүүлнэ.
 2. Unit тест (`tests/test_buffer.c`) ажиллуулна.
-3. `tests/cases.csv`-ийн 27 тохиолдлыг ажиллуулна (~1 минут).
-4. Үр дүнг `tests/results.md` хүснэгт, лог-ийг `tests/logs/<ID>.jsonl.gz` болгож хадгална.
+3. `tests/cases.csv`-ийн 31 тохиолдлыг ажиллуулна (~1 минут).
+4. Үр дүнг `tests/results.md` хүснэгт, лог-ийг `tests/logs/<ID>.jsonl.gz` болгож хадгална. **Өмнөх үр дүнг дарж бичнэ.** Том логийн эхний 20 000 мөрийг л хадгална (GitHub-ийн хэмжээ); шалгалтыг бүтэн лог дээр хийдэг.
+
+`check_log.py`-ийн нөхцлүүд: I1 `0 ≤ count ≤ size`, I2 дүүрсэн нүд = count, I3 FIFO, I4 slot-д зөв item, I5 семафорын бодит утга (`full ≤ count`, `empty ≤ size − count`), I6 `in`/`out` заагч ба буферийн бүх нүд. Тестийн бүлгүүд: A буруу оролт, B үндсэн, C захын утга, D стресс/регресс, E БД2 шүүмжийн регресс.
+
+ThreadSanitizer: `make tsan`. GitHub дээр commit бүрт `.github/workflows/ci.yml` автоматаар `make strict`, `make test`, `make tsan` ажиллуулна.
 
 Зөвхөн зарим тохиолдол: `python3 tests/run_tests.py B1 C3`
 
@@ -152,7 +203,7 @@ UI ба тест энэ протоколоор C програмтай харил
 | `ev` | Талбарууд | Утга |
 |---|---|---|
 | `config` | `sleep, producers, consumers, size, prod_ms, cons_ms` | эхлэх тохиргоо |
-| `produce` / `consume` | `who, item, slot, count, in, out, buf[]` | mutex **дотор** хэвлэгдэнэ → буферийн бодит төлөв |
+| `produce` / `consume` | `who, item, slot, count, in, out, empty, full, buf[]` | mutex **дотор** хэвлэгдэнэ → буферийн бодит төлөв. `empty`, `full` = `sem_getvalue` |
 | `wait` | `who, reason` (`full` / `empty`) | thread семафор дээр блоклогдлоо |
 | `wake` | `who, reason` | блоклогдсон thread сэрлээ |
 | `speed` | `prod_ms, cons_ms` | хурд өөрчлөгдлөө |
@@ -172,5 +223,7 @@ stdin команд (мөр тутам): `prod_ms <0..10000>`, `cons_ms <0..10000
 | UI: "C програм олдсонгүй" | Төслийн хавтсанд `make` ажиллуулна. Эсвэл `python3 src/gui.py --bin /зам/pc` |
 | `expected declaration or statement at end of input` | Файл дутуу хуулагдсан. Copy-paste хийхийн оронд repo-оос `git clone` хийнэ |
 | `./pc: No such file or directory` | Хөрвүүлэлт амжилтгүй болсон. Дээрх алдааг уншина |
-| 0 мс хурдтай UI удаашрах | Секундэд 100 мянга+ event гардаг тул UI сүүлийнхийг л харуулна. Бүх event лог-д хадгалагдана |
+| 0 мс хурдтай UI удаашрах | Секундэд 100 мянга+ event гардаг. UI сүүлийн төлөвийг 25 удаа/сек зурж, лог цонхонд сүүлийн 120 event-ийг харуулна. Python гүйцэхгүй бол C програм stdout дээр түр хүлээдэг тул санах ой өсөхгүй (~55 MB) |
+| `make ui`: `couldn't connect to display` | Дэлгэц алга. `xvfb-run -a python3 src/gui.py` эсвэл WSLg/X server ашиглана |
+| `make test` удаан | Ердийн: ~1 минут. Зөвхөн заримыг: `python3 tests/run_tests.py E1 E2` |
 | macOS дээр семафор ажиллахгүй | 1-р хэсгийн тэмдэглэлийг үзнэ үү (WSL эсвэл Linux) |
