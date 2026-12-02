@@ -15,6 +15,7 @@
  * JSON горимд stdin-ээс мөр тутам команд уншиж, хурдыг ажиллаж байхад нь өөрчилнө:
  *   prod_ms <N>     producer-ийн хурд
  *   cons_ms <N>     consumer-ийн хурд
+ * N нь [0..10000] бүхэл тоо. Буруу/хэт урт мөрөнд {"ev":"error"} буцаана.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,10 +94,8 @@ void *producer(void *param)
         item = rand_r(&seed);               /* санамсаргүй тоо   */
         if (insert_item(item))
             fprintf(stderr, "producer %d: insert алдаа\n", id);
-        else {
-            atomic_fetch_add(&total_produced, 1);
-            if (!json) printf("producer %d produced %d\n", id, item);
-        }
+        else
+            atomic_fetch_add(&total_produced, 1);   /* мөрийг buffer.c mutex дотор хэвлэнэ */
     }
     return NULL;
 }
@@ -114,36 +113,57 @@ void *consumer(void *param)
         random_sleep(cons_ms, &seed);
         if (remove_item(&item))
             fprintf(stderr, "consumer %d: remove алдаа\n", id);
-        else {
+        else
             atomic_fetch_add(&total_consumed, 1);
-            if (!json) printf("consumer %d consumed %d\n", id, item);
-        }
     }
     return NULL;
 }
 
 /* --- Алхам 5: UI-аас ирэх команд унших thread ----------------------- */
 
+/* "prod_ms 200" хэлбэрийн мөрийг хатуу шалгана (шүүмж #10):
+ * яг 2 үг, 2 дахь нь [0..10000] бүхэл тоо, араас нь илүү тэмдэгт байхгүй. */
+static int parse_command(const char *line, int *which, int *value)
+{
+    char cmd[16], num[16], extra[2];
+    if (sscanf(line, "%15s %15s %1s", cmd, num, extra) != 2)
+        return -1;
+    if (strcmp(cmd, "prod_ms") == 0)      *which = 0;
+    else if (strcmp(cmd, "cons_ms") == 0) *which = 1;
+    else return -1;
+    char *end;
+    errno = 0;
+    long v = strtol(num, &end, 10);
+    if (errno != 0 || end == num || *end != '\0' || v < 0 || v > 10000)
+        return -1;
+    *value = (int)v;
+    return 0;
+}
+
 void *control(void *param)
 {
     (void)param;
-    char line[128], cmd[32];
-    int v;
+    char line[128];
     while (fgets(line, sizeof line, stdin) != NULL) {
-        int ok = sscanf(line, "%31s %d", cmd, &v) == 2 && v >= 0 && v <= 10000;
+        int too_long = 0;
+        if (strchr(line, '\n') == NULL && !feof(stdin)) {
+            /* 127-оос урт мөр: үлдсэнийг хаяж, нэг л алдаа буцаана */
+            int ch;
+            while ((ch = getchar()) != '\n' && ch != EOF)
+                ;
+            too_long = 1;
+        }
+        int which = 0, v = 0;
+        int ok = !too_long && parse_command(line, &which, &v) == 0;
         flockfile(stdout);
-        if (ok && strcmp(cmd, "prod_ms") == 0)
-            atomic_store(&prod_ms, v);
-        else if (ok && strcmp(cmd, "cons_ms") == 0)
-            atomic_store(&cons_ms, v);
-        else
-            ok = 0;
-        if (ok)
+        if (ok) {
+            atomic_store(which == 0 ? &prod_ms : &cons_ms, v);
             printf("{\"t\":%ld,\"ev\":\"speed\",\"prod_ms\":%d,\"cons_ms\":%d}\n",
                    buffer_now_ms(), atomic_load(&prod_ms), atomic_load(&cons_ms));
-        else
-            printf("{\"t\":%ld,\"ev\":\"error\",\"msg\":\"буруу команд\"}\n",
-                   buffer_now_ms());
+        } else {
+            printf("{\"t\":%ld,\"ev\":\"error\",\"msg\":\"%s\"}\n", buffer_now_ms(),
+                   too_long ? "хэт урт команд" : "буруу команд");
+        }
         funlockfile(stdout);
     }
     return NULL;   /* stdin хаагдсан - зүгээр л зогсоно */
@@ -180,6 +200,7 @@ int main(int argc, char *argv[])
 
     setvbuf(stdout, NULL, _IOLBF, 0);   /* мөр бүрийг шууд гаргах */
     buffer_set_json(json);
+    buffer_set_text(!json);
     if (json)
         printf("{\"t\":0,\"ev\":\"config\",\"sleep\":%d,\"producers\":%d,"
                "\"consumers\":%d,\"size\":%d,\"prod_ms\":%d,\"cons_ms\":%d}\n",
