@@ -127,7 +127,9 @@ consumer 2 consumed 276671478
 make ui          # эсвэл: python3 src/gui.py
 ```
 
-![UI ерөнхий харагдах байдал](images/pass.png)
+![UI ерөнхий харагдах байдал (v2.0, номын жишээ)](images/bd2-book.png)
+
+![Producer давамгай: буфер дүүрч, семафорын самбар бодит утга харуулна](images/bd2-producer.png)
 
 ### 4.1 Тохиргоо (зүүн хэсэг)
 
