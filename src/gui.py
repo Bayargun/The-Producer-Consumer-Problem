@@ -1,7 +1,19 @@
+"""gui.py - Producer-Consumer UI (Tkinter)
+
+./pc -j ...-г дэд процесс болгон ажиллуулж, JSON event-ийг бодит цагт дүрсэлнэ.
+
+БД2 өөрчлөлт (II-4-5 шүүмжийн дагуу):
+  #1  семафорын самбар C програмын sem_getvalue бодит утгыг харуулна
+  #2  санах ой хязгаартай: event-ийг reader thread шууд загварт хэрэглэнэ,
+      хязгааргүй queue байхгүй, лог RAW_MAX мөрөөр хязгаарлагдана
+  #4  ажиллаж байхад бэлэн хувилбарын жагсаалт түгжигдэнэ
+  #5  график 20 мс тутмын min/max-ийг зурна (хурдан хэлбэлзэл алдагдахгүй)
+  #11 "сэрлээ" өнгө тайлбарт нэмэгдэж, wait тоолуурын нэр тодорхой болсон
+"""
 import argparse
 import json
 import os
-import queue
+from collections import deque
 import subprocess
 import sys
 import threading
@@ -36,7 +48,9 @@ C = dict(
     sleep="#9a9a9f", accent="#2f5fb3",
 )
 FONT = "DejaVu Sans"
-FLASH = 0.35              
+FLASH = 0.35
+RAW_MAX = 200_000         # санах ойд хадгалах лог мөрийн дээд тоо (≈40 MB)
+LOG_SHOW = 120            # нэг tick-д лог цонхонд харуулах event
 
 class Model:
     def __init__(self):
@@ -54,7 +68,8 @@ class Model:
         for i in range(1, n_cons + 1):
             self.threads[f"C{i}"] = {"state": "sleep", "since": 0.0, "n": 0}
         self.slot_flash = {}           # slot -> (kind, wall_time)
-        self.samples = []              # (t_ms, count) - графикт
+        self.samples = deque(maxlen=6000)   # (t_ms, min, max) - 20 мс тутам
+        self.sem_empty, self.sem_full = size, 0   # C-ийн sem_getvalue утга
         self.last_t = 0
         self.speed = None
         self.end = None
@@ -81,13 +96,15 @@ class Model:
             if th:
                 th.update(state=ev, since=now)
                 th["n"] += 1
-            # графикийн цэг (20 мс-ээс ойр бол сүүлийнхийг солино)
+            if "empty" in e:
+                self.sem_empty, self.sem_full = e["empty"], e["full"]
+            # графикийн цэг: 20 мс-ийн цонхонд хамгийн бага/их утгыг хадгална
+            c = self.count
             if self.samples and t - self.samples[-1][0] < 20:
-                self.samples[-1] = (t, self.count)
+                t_, lo, hi = self.samples[-1]
+                self.samples[-1] = (t_, min(lo, c), max(hi, c))
             else:
-                self.samples.append((t, self.count))
-                if len(self.samples) > 6000:
-                    del self.samples[:1000]
+                self.samples.append((t, c, c))
         elif ev == "wait":
             self.waits += 1
             th = self.threads.get(e["who"])
@@ -142,8 +159,13 @@ class App:
         self.binary = binary
         self.model = Model()
         self.proc = None
-        self.q = queue.Queue()
-        self.raw = []                   
+ 
+        self.lock = threading.Lock()    # model, raw, pending-ийг хамгаална
+        self.raw = []                   # эхний RAW_MAX мөр (prefix нь бүрэн лог)
+        self.raw_total = 0
+        self.pending = deque(maxlen=LOG_SHOW)   # лог цонхонд харуулах event
+        self.skipped = 0
+        self.finished = False
         self.started_at = None
         self.duration = 0
         self.status = "idle"            
@@ -183,6 +205,7 @@ class App:
         cb = ttk.Combobox(left, textvariable=self.preset, values=list(PRESETS),
                           state="readonly", width=30)
         cb.pack(anchor="w", fill="x")
+        self.preset_cb = cb
         cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_preset(self.preset.get()))
 
         self.vars = {}
@@ -234,7 +257,7 @@ class App:
         stats.pack(fill="x")
         self.stat = {}
         for i, (key, label) in enumerate([("produced", "Produced"), ("consumed", "Consumed"),
-                                           ("waits", "Wait тоо"), ("rate", "item/сек")]):
+                                           ("waits", "Блоклогдсон (wait)"), ("rate", "item/сек")]):
             f = ttk.Frame(stats, style="Panel.TFrame")
             f.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 18), pady=2)
             self.stat[key] = ttk.Label(f, text="0", style="Big.TLabel")
@@ -242,7 +265,7 @@ class App:
             ttk.Label(f, text=label, style="Muted.TLabel").pack(anchor="w")
 
         ttk.Label(left, text="Синхрончлолын объектууд", style="Muted.TLabel").pack(anchor="w", pady=(10, 2))
-        self.sem = tk.Canvas(left, width=270, height=96, bg=C["panel"], highlightthickness=0)
+        self.sem = tk.Canvas(left, width=270, height=128, bg=C["panel"], highlightthickness=0)
         self.sem.pack(anchor="w")
 
         ttk.Separator(left).pack(fill="x", pady=10)
@@ -347,24 +370,50 @@ class App:
         except OSError as ex:
             messagebox.showerror("Эхлүүлж чадсангүй", str(ex))
             return
-        self.model.reset(cfg["size"], cfg["producers"], cfg["consumers"])
-        self.raw = []
-        self.q = queue.Queue()
+        with self.lock:
+            self.model.reset(cfg["size"], cfg["producers"], cfg["consumers"])
+            self.raw = []
+            self.raw_total = 0
+            self.pending.clear()
+            self.skipped = 0
+            self.finished = False
         self.duration = cfg["duration"]
         self.started_at = time.monotonic()
         self.status = "running"
         self.log_clear()
         self.log_add(f"$ {' '.join(os.path.relpath(c, ROOT) if i == 0 else c for i, c in enumerate(cmd))}",
                      "info")
-        threading.Thread(target=self._reader, args=(self.proc, self.q), daemon=True).start()
+        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         self._set_inputs_state("disabled")
 
-    def _reader(self, proc, q):
-        """Тусдаа thread: C програмын stdout-ийг мөр мөрөөр уншиж дараалалд хийнэ."""
+    def _reader(self, proc):
+        """Тусдаа thread: C програмын stdout-ийг мөр мөрөөр уншиж ШУУД загварт хэрэглэнэ.
+
+        БД2 (шүүмж #2): өмнө нь мөр бүрийг хязгааргүй queue-д хийж, UI thread
+        гүйцэхгүй үед санах ой шугаман өсдөг байв. Одоо queue байхгүй: UI зөвхөн
+        сүүлийн төлөвийг зурна, лог цонхонд сүүлийн LOG_SHOW event л үлдэнэ.
+        UI удаан бол pipe дүүрч, C програм stdout дээр түр хүлээнэ (backpressure),
+        санах ой өсөхгүй."""
         for line in proc.stdout:
-            q.put(line)
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                e = None
+            with self.lock:
+                if proc is not self.proc:      # Reset хийсэн бол хуучин процесс
+                    return
+                self.raw_total += 1
+                if len(self.raw) < RAW_MAX:
+                    self.raw.append(line)
+                if e is not None:
+                    self.model.apply(e)
+                    if len(self.pending) == LOG_SHOW:
+                        self.skipped += 1
+                    self.pending.append(e)
         proc.wait()
-        q.put(None)                    # дууссан тэмдэг
+        with self.lock:
+            if proc is self.proc:
+                self.finished = True
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -378,14 +427,19 @@ class App:
                 self.proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-        self.proc = None
+        with self.lock:
+            self.proc = None
+            self.raw = []
+            self.raw_total = 0
+            self.pending.clear()
+            self.finished = False
         self.status = "idle"
         self.started_at = None
-        self.raw = []
         self.vars["duration"].set("60")
         self.apply_preset(next(iter(PRESETS)))
         cfg, _ = self.read_inputs()
-        self.model.reset(cfg["size"], cfg["producers"], cfg["consumers"])
+        with self.lock:
+            self.model.reset(cfg["size"], cfg["producers"], cfg["consumers"])
         self.err.config(text="")
         self.log_clear()
         self._set_inputs_state("normal")
@@ -409,18 +463,23 @@ class App:
     def _set_inputs_state(self, state):
         for key in LIMITS:
             self.__dict__[f"spin_{key}"].config(state=state)
+        # БД2 (шүүмж #4): ажиллаж байхад preset сонгох боломжгүй
+        self.preset_cb.config(state="readonly" if state == "normal" else "disabled")
 
     def save_log(self):
         if not self.raw:
             messagebox.showinfo("Лог хоосон", "Эхлээд програмаа ажиллуулна уу.")
             return
+        with self.lock:
+            lines, total = list(self.raw), self.raw_total
         name = time.strftime("run_%Y%m%d_%H%M%S.jsonl")
         path = filedialog.asksaveasfilename(initialdir=os.path.join(ROOT, "tests"),
                                             initialfile=name, defaultextension=".jsonl")
         if path:
             with open(path, "w", encoding="utf-8") as f:
-                f.writelines(self.raw)
-            self.log_add(f"  лог хадгалагдлаа: {path} ({len(self.raw)} мөр)", "info")
+                f.writelines(lines)
+            note = "" if total <= len(lines) else f", нийт {total}-ийн эхний хэсэг"
+            self.log_add(f"  лог хадгалагдлаа: {path} ({len(lines)} мөр{note})", "info")
 
     def verify(self):
         """tests/check_log.py-г одоогийн ажиллагааны лог дээр ажиллуулна."""
@@ -431,8 +490,13 @@ class App:
         if not os.path.isfile(checker):
             messagebox.showerror("Олдсонгүй", f"{checker} файл алга.")
             return
-        r = subprocess.run([sys.executable, checker], input="".join(self.raw),
+        with self.lock:
+            text, n, total = "".join(self.raw), len(self.raw), self.raw_total
+        r = subprocess.run([sys.executable, checker], input=text,
                            capture_output=True, text=True)
+        if total > n:
+            r.stdout += (f"\n(Тэмдэглэл: нийт {total} мөрийн эхний {n} мөрийг шалгав. "
+                         f"Эхлэлээс тасралтгүй хэсэг тул шалгалт хүчинтэй.)")
         title = "PASS" if r.returncode == 0 else "FAIL"
         (messagebox.showinfo if r.returncode == 0 else messagebox.showerror)(
             f"check_log.py: {title}", r.stdout + r.stderr)
@@ -457,32 +521,19 @@ class App:
         self.log.config(state="disabled")
 
     def tick(self):
-        """40 мс тутам: ирсэн event-үүдийг загварт хэрэглээд дахин зурна."""
-        processed, shown, finished = 0, [], False
-        while processed < 40000:
-            try:
-                line = self.q.get_nowait()
-            except queue.Empty:
-                break
-            if line is None:
-                finished = True
-                break
-            processed += 1
-            self.raw.append(line)
-            try:
-                e = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            self.model.apply(e)
-            shown.append(e)
-        if len(shown) > 120:         
-            self.log_add(f"  … {len(shown) - 120} event алгасав (бүгд лог файлд бий)", "info")
-            shown = shown[-120:]
-        for e in shown:
-            self.log_add(*describe(e))
-        if finished:
-            self._finished()
-        self.draw()
+        """40 мс тутам: reader thread-ийн шинэчилсэн загварыг зурна."""
+        with self.lock:
+            shown = list(self.pending)
+            self.pending.clear()
+            skipped, self.skipped = self.skipped, 0
+            finished, self.finished = self.finished, False
+            if skipped:
+                self.log_add(f"  … {skipped} event алгасав (лог хадгалахад бий)", "info")
+            for e in shown:
+                self.log_add(*describe(e))
+            if finished:
+                self._finished()
+            self.draw()
         self.root.after(40, self.tick)
 
     def _finished(self):
@@ -522,8 +573,13 @@ class App:
     def draw_sem(self):
         m, c = self.model, self.sem
         c.delete("all")
-        rows = [("empty", m.size - m.count, C["prod"], "сул"),
-                ("full", m.count, C["cons"], "дүүрсэн")]
+        # БД2 (шүүмж #1): C програмын sem_getvalue-ийн БОДИТ утга.
+        # sem_wait-ийг давсан ч sem_post хийгээгүй thread-ийн нүд аль ч
+        # семафорт тоологдохгүй тул empty + full <= size.
+        transit = max(0, m.size - m.sem_empty - m.sem_full)
+        rows = [("empty", m.sem_empty, C["prod"], "сул"),
+                ("full", m.sem_full, C["cons"], "дүүрсэн"),
+                ("замд", transit, C["sleep"], "post хүлээж")]
         for i, (name, val, col, hint) in enumerate(rows):
             y = 6 + i * 30
             c.create_text(0, y + 9, text=name, anchor="w", font=(FONT, 10, "bold"), fill=C["ink"])
@@ -531,9 +587,11 @@ class App:
             w = 120 * val / max(1, m.size)
             c.create_rectangle(52, y, 52 + w, y + 18, fill=col, outline="")
             c.create_text(180, y + 9, text=f"{val}  {hint}", anchor="w", font=(FONT, 9), fill=C["muted"])
-        y = 66
+        y = 92
         c.create_text(0, y + 9, text="mutex", anchor="w", font=(FONT, 10, "bold"), fill=C["ink"])
-        c.create_text(52, y + 9, text="buffer[in/out]-д нэг л thread хандана",
+        c.create_text(0, y + 30, text=f"empty+full = {m.sem_empty + m.sem_full} ≤ size = {m.size}",
+                      anchor="w", font=(FONT, 8), fill=C["muted"])
+        c.create_text(52, y + 9, text="buffer-т нэг л thread хандана",
                       anchor="w", font=(FONT, 8), fill=C["muted"])
 
     def _thread_grid(self, names, x0, y0, width, color, soft):
@@ -581,7 +639,8 @@ class App:
         c.create_text(pad, 18, text="Producer thread-үүд", anchor="w",
                       font=(FONT, 10, "bold"), fill=C["prod"])
         lx = W - pad   # өнгөний тайлбар
-        for txt, fill, out in [("хүлээж байна (sem_wait)", C["wait_soft"], C["wait"]),
+        for txt, fill, out in [("сэрлээ", C["prod_soft"], C["accent"]),
+                               ("хүлээж байна (sem_wait)", C["wait_soft"], C["wait"]),
                                ("produce/consume", C["prod_soft"], C["prod"]),
                                ("sleep", C["panel"], C["line"])]:
             tid = c.create_text(lx, 18, text=txt, anchor="e", font=(FONT, 8), fill=C["muted"])
@@ -667,16 +726,20 @@ class App:
             tm = t0 + s * 1000
             c.create_text(x_of(tm), H - b + 10, text=f"{tm / 1000:.0f}s", font=(FONT, 7),
                           fill=C["muted"])
+        # 20 мс-ийн цонх бүрийн min..max-ийг босоо зураасаар (хурдан хэлбэлзэл)
         pts = []
         prev = 0
-        for tm, v in m.samples:
+        for tm, lo, hi in m.samples:
             if tm < t0:
-                prev = v
+                prev = hi
                 continue
+            x = x_of(tm)
+            if hi != lo:
+                c.create_line(x, y_of(lo), x, y_of(hi), fill=C["accent"], width=1)
             if not pts:
                 pts += [x_of(t0), y_of(prev)]
-            pts += [x_of(tm), y_of(prev), x_of(tm), y_of(v)]   
-            prev = v
+            pts += [x, y_of(prev), x, y_of(hi)]
+            prev = hi
         if pts:
             pts += [x_of(m.last_t), y_of(prev)]
             c.create_line(*pts, fill=C["accent"], width=2)

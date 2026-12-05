@@ -7,7 +7,7 @@
     python3 tests/run_tests.py --cases tests/my_cases.csv
 
 Хийх зүйлс:
-  1. C кодыг -Wall -Wextra -Werror-тэй хөрвүүлнэ
+  1. C кодыг -Wall -Wextra -Wpedantic -Werror-тэй хөрвүүлнэ
   2. tests/test_buffer.c unit тестийг ажиллуулна
   3. tests/cases.csv-ийн тохиолдол бүрийг ажиллуулж, хүлээгдэх үр дүнтэй харьцуулна
   4. Үр дүнг tests/results.md хүснэгт, tests/logs/*.jsonl.gz лог болгон хадгална
@@ -34,12 +34,12 @@ def sh(cmd, **kw):
 
 # ---------------------------------------------------------------- build/unit
 def build():
-    r = sh(["gcc", "-Wall", "-Wextra", "-Werror", "-pthread",
+    r = sh(["gcc", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
             "src/buffer.c", "src/main.c", "-o", "pc"])
     if r.returncode != 0:
         print("ХӨРВҮҮЛЭЛТ АМЖИЛТГҮЙ:\n" + r.stderr)
         sys.exit(1)
-    r2 = sh(["gcc", "-Wall", "-Wextra", "-Werror", "-pthread",
+    r2 = sh(["gcc", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-pthread",
              "src/buffer.c", "tests/test_buffer.c", "-o", "tests/test_buffer"])
     if r2.returncode != 0:
         print("test_buffer хөрвүүлэлт амжилтгүй:\n" + r2.stderr)
@@ -51,7 +51,7 @@ def unit_tests():
     lines = [l for l in r.stdout.splitlines() if l.strip()]
     # init(0), init(65) хоёулаа -1 буцаах ёстой
     ok = r.returncode == 0 and "FAIL" not in r.stdout and \
-        sum("PASS" in l for l in lines) == 3 and \
+        sum("PASS" in l for l in lines) == 4 and \
         all("-> -1" in l for l in lines if l.startswith("init("))
     return ok, lines
 
@@ -135,6 +135,40 @@ def run_case(cid, args, expect):
         return ok, (f"speed={len(sp)} error={len(er)}; produce өмнө {before}, "
                     f"дараа {after}"), None, time.monotonic() - t0
 
+    if expect == "textorder":
+        # БД2 (шүүмж #6): номын текст горимд "consumed X" нь "produced X"-ээс
+        # өмнө гарах ёсгүй (одоо мөрийг mutex дотор хэвлэдэг)
+        r = subprocess.run([PC] + argv, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=sleep_sec + 30)
+        produced, bad, n = set(), 0, 0
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 4 and parts[2] == "produced":
+                produced.add(parts[3]); n += 1
+            elif len(parts) == 4 and parts[2] == "consumed":
+                n += 1
+                if parts[3] not in produced:
+                    bad += 1
+                else:
+                    produced.discard(parts[3])
+        return bad == 0 and n > 0, f"{n} мөр, дараалал зөрсөн {bad}", None, time.monotonic() - t0
+
+    if expect == "stdin_strict":
+        # БД2 (шүүмж #10): илүүдэл тэмдэгт, муж хэтэрсэн, хэт урт мөрийг татгалзана
+        cmds = ["prod_ms 200abc", "prod_ms 10001", "cons_ms -5", "prod_ms",
+                "prod_ms 1 2", "x" * 300, "prod_ms 300", "cons_ms 0"]
+        p = subprocess.Popen([PC, "-j"] + argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        time.sleep(0.3)
+        p.stdin.write("\n".join(cmds) + "\n"); p.stdin.flush()
+        out, _ = p.communicate(timeout=sleep_sec + 5)
+        ev = [json.loads(l) for l in out.splitlines() if l.startswith("{")]
+        sp = [e for e in ev if e["ev"] == "speed"]
+        er = [e for e in ev if e["ev"] == "error"]
+        ok = len(er) == 6 and len(sp) == 2 and sp[-1]["prod_ms"] == 300 and sp[-1]["cons_ms"] == 0
+        return ok, f"{len(cmds)} команд → error={len(er)} (хүлээгдэх 6), speed={len(sp)} (2)", \
+            None, time.monotonic() - t0
+
     # pass, pass,mean>=X, pass,mean<=X, pass,alternate
     r = subprocess.run([PC, "-j"] + argv, stdin=subprocess.DEVNULL, capture_output=True,
                        text=True, timeout=sleep_sec + 30)
@@ -181,7 +215,7 @@ def main():
     ap.add_argument("--out", default=os.path.join(TESTS, "results.md"))
     opt = ap.parse_args()
 
-    print("1) Хөрвүүлж байна (-Wall -Wextra -Werror)...")
+    print("1) Хөрвүүлж байна (-Wall -Wextra -Wpedantic -Werror)...")
     build()
     print("   OK")
 

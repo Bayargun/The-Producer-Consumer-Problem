@@ -1,0 +1,14 @@
+# БД2 (шүүмж 7.2): commit бүр дээр тест болон ThreadSanitizer автоматаар ажиллана
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (strict)
+        run: make strict
+      - name: Unit + 31 cases
+        run: make test
+      - name: ThreadSanitizer
+        run: make tsan
